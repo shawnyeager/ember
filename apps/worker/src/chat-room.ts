@@ -98,12 +98,13 @@ import { eachAtMost, JobQueue } from "./at-once";
 import { isFresh, keptBlockedWords, NO_BLOCKED_WORDS, outdated, type KeptBlockedWords } from "./blocked-words";
 import { type ActingButton, actingButton, clickPayload } from "./bots/clicks";
 import { payloadOf, slackMessage, type SlackMessage, type SlackPayload } from "./bots/slack";
+import { mrkdwnHtml } from "./bots/mrkdwn";
 import { postClick, postWebhook, WebhookError, webhookPayload, type ClickAnswer, type Reply } from "./bots/webhooks";
 import { keptCards } from "./cards";
 import { Courier, ENTRIES_PER_CALL } from "./courier";
-import { openDb, type Db } from "./db";
+import { openDb, statement, type Db } from "./db";
 import type { Env } from "./env";
-import { attachedFile, Blobs, objectKey, previewKey, type Identified, type RoomBlob, type UploadedPart } from "./files/blobs";
+import { attachedFile, Blobs, objectKey, previewKey, type AttachedFile, type Identified, type RoomBlob, type UploadedPart } from "./files/blobs";
 import type { ImageSize } from "./files/images";
 import { storeArriving, withPreview, type ArrivingFile, type StreamedFile } from "./files/streamed";
 import { NO_STORAGE, type Uploader } from "./files/uploads";
@@ -3273,5 +3274,161 @@ export class ChatRoom extends DurableObject<Env> {
         // As above.
       }
     }
+  }
+
+  async importBlob(
+    roomId: RoomId,
+    blob: {
+      id: string;
+      uploaderId: UserId;
+      filename: string;
+      contentType: string;
+      byteSize: number;
+      metadata: string;
+      preview: ImageSize | null;
+      createdAt: string;
+      parentId: string | null;
+      alsoSent: boolean;
+    },
+  ): Promise<void> {
+    await this.serially(async () => {
+      const db = this.dbFor();
+      await db.run(
+        `INSERT INTO blobs (id, room_id, uploader_id, filename, content_type, byte_size, metadata, parts, created_at, completed_at, preview, parent_id, also_sent)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
+        blob.id,
+        roomId,
+        blob.uploaderId,
+        blob.filename,
+        blob.contentType,
+        blob.byteSize,
+        blob.metadata,
+        blob.createdAt,
+        blob.createdAt,
+        blob.preview ? JSON.stringify(blob.preview) : null,
+        blob.parentId,
+        blob.alsoSent ? 1 : 0,
+      );
+    });
+  }
+
+  async importMessages(
+    roomId: RoomId,
+    items: Array<{
+      id: string;
+      clientMessageId: string;
+      creatorId: UserId;
+      creatorName: string;
+      slackPayload: SlackPayload;
+      attachment?: AttachedFile | null;
+      createdAt: string;
+      parentId?: string | null;
+      alsoSend?: boolean;
+      boosts?: Array<{ id: string; boosterId: UserId; boosterName: string; content: string; createdAt: string }>;
+    }>,
+  ): Promise<{ inserted: number; skipped: number; errors: string[] }> {
+    return this.serially(async () => {
+      const db = this.dbFor();
+      const [maxRow] = await db.all<{ seq: number }>(`SELECT coalesce(max(change_seq), 0) AS seq FROM messages WHERE room_id = ?`, roomId);
+      let nextSeq = Number(maxRow?.seq ?? 0) + 1;
+
+      let inserted = 0;
+      let skipped = 0;
+      const errors: string[] = [];
+
+      for (const item of items) {
+        const [exists] = await db.all<{ id: string }>(`SELECT id FROM messages WHERE room_id = ? AND id = ? LIMIT 1`, roomId, item.id);
+        if (exists) {
+          skipped++;
+          continue;
+        }
+
+        const parsed = slackMessage(item.slackPayload, false, false);
+        let markup = "";
+        let cards: Card[] = [];
+        if (typeof parsed === "string") {
+          const rawText = typeof item.slackPayload.text === "string" ? item.slackPayload.text : "";
+          if (rawText.trim()) {
+            markup = mrkdwnHtml(rawText.slice(0, 7500), "mrkdwn", false);
+          }
+        } else {
+          markup = parsed.markup;
+          cards = parsed.cards;
+        }
+
+        let body: StoredBody;
+        if (!markup && cards.length === 0) {
+          if (!item.attachment) {
+            skipped++;
+            continue;
+          }
+          body = { html: "", plainText: "", mentions: [] };
+        } else {
+          const prepared = await this.prepareWithCards(markup, cards);
+          if (typeof prepared === "string") {
+            const rawText = typeof item.slackPayload.text === "string" ? item.slackPayload.text : "";
+            const fallback = rawText.trim() ? await this.prepare(mrkdwnHtml(rawText.slice(0, 6000), "mrkdwn", false)) : null;
+            if (fallback && typeof fallback !== "string") {
+              body = fallback;
+            } else if (item.attachment) {
+              body = { html: "", plainText: "", mentions: [] };
+            } else {
+              errors.push(`${item.id}: ${prepared}`);
+              skipped++;
+              continue;
+            }
+          } else {
+            body = prepared;
+          }
+        }
+
+        const inRoom = !item.parentId || Boolean(item.alsoSend);
+        const seq = nextSeq++;
+        const stmts = [
+          statement(
+            `INSERT INTO messages (id, room_id, client_message_id, creator_id, creator_name, body, plain_text, mentions, notifies, created_at, updated_at, change_seq, attachment, cards, parent_id, in_room)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
+            item.id,
+            roomId,
+            item.clientMessageId,
+            item.creatorId,
+            item.creatorName,
+            body.html,
+            body.plainText,
+            JSON.stringify(body.mentions),
+            body.notifies ?? null,
+            item.createdAt,
+            item.createdAt,
+            seq,
+            item.attachment ? JSON.stringify(item.attachment) : null,
+            body.cards && body.cards.length > 0 ? JSON.stringify(body.cards) : null,
+            item.parentId ?? null,
+            inRoom ? 1 : 0,
+          ),
+          ...(item.attachment
+            ? [statement(`UPDATE blobs SET message_id = ? WHERE id = ? AND room_id = ?`, item.id, item.attachment.id, roomId)]
+            : []),
+          ...(item.boosts ?? []).map((b) =>
+            statement(
+              `INSERT INTO boosts (id, room_id, message_id, booster_id, booster_name, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING`,
+              b.id,
+              roomId,
+              item.id,
+              b.boosterId,
+              b.boosterName,
+              b.content,
+              b.createdAt,
+            ),
+          ),
+        ];
+
+        await db.batch(stmts);
+        inserted++;
+      }
+
+      // Reset cached MessageStore seq so future live messages pick up max(change_seq) cleanly.
+      this.store = null;
+      return { inserted, skipped, errors };
+    });
   }
 }

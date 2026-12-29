@@ -147,7 +147,7 @@ import { directoryOf, TooSoon, tooSoonAfter, versionOf } from "./avatar-tokens";
 import { banProblem, type BanProblem } from "./bans";
 import { blockedWordsVersion, type BlockedWords } from "./blocked-words";
 import { botFileTokenOf, botKeyOf, directBotToken, isBotToken, newBotToken, webhookTokenOf } from "./bots/keys";
-import { openDb, type Db } from "./db";
+import { openDb, statement, type Db } from "./db";
 import {
   alreadyAMemberEmail,
   emailDomainLinkEmail,
@@ -7644,6 +7644,129 @@ export class Workspace extends DurableObject<Env> {
       await this.store.registerLegacyRoom(id, authors, new Date().toISOString());
     }
     if (unregistered.length > 0) await this.wakeAt(Date.now());
+  }
+
+  async importSetup(input: {
+    users: Array<{ key: string; name: string; email?: string | null; isBot: boolean; createdAt: string }>;
+    rooms: Array<{ key: string; name?: string; kind: "open" | "closed" | "direct"; memberKeys?: string[]; createdAt: string; lastMessageAt?: string | null }>;
+  }): Promise<{ adminUserId: UserId; userMap: Record<string, UserId>; roomMap: Record<string, RoomId> }> {
+    return this.oneAtATime(async () => {
+      const [admin] = await this.db.all<{ id: UserId }>(`SELECT id FROM users WHERE role = 1 AND status = 0 ORDER BY created_at ASC LIMIT 1`);
+      if (!admin) throw new Error("No active administrator user found");
+      const adminUserId = admin.id;
+
+      const userMap: Record<string, UserId> = {};
+      for (const u of input.users) {
+        let matched: UserId | null = null;
+        if (u.email) {
+          const [byEmail] = await this.db.all<{ id: UserId }>(`SELECT id FROM users WHERE lower(email_address) = lower(?) LIMIT 1`, u.email);
+          if (byEmail) matched = byEmail.id;
+        }
+        if (!matched) {
+          const [byName] = await this.db.all<{ id: UserId }>(`SELECT id FROM users WHERE name = ? AND status = 1 LIMIT 1`, u.name);
+          if (byName) matched = byName.id;
+        }
+        if (!matched) {
+          const newId = sortableId(Date.parse(u.createdAt) || Date.now()) as UserId;
+          const role = u.isBot ? 2 : 0;
+          await this.db.run(
+            `INSERT INTO users (id, name, email_address, role, status, guest, created_at, updated_at) VALUES (?, ?, NULL, ?, 1, 0, ?, ?)`,
+            newId,
+            u.name,
+            role,
+            u.createdAt,
+            u.createdAt,
+          );
+          matched = newId;
+        }
+        userMap[u.key] = matched;
+      }
+
+      const roomMap: Record<string, RoomId> = {};
+      for (const r of input.rooms) {
+        if (r.kind === "direct") {
+          const memberIds = [...new Set([adminUserId, ...(r.memberKeys ?? []).map((k) => userMap[k]).filter((v): v is UserId => Boolean(v))])].sort();
+          const dKey = JSON.stringify(memberIds);
+          const [existing] = await this.db.all<{ id: RoomId }>(`SELECT id FROM rooms WHERE direct_key = ? LIMIT 1`, dKey);
+          if (existing) {
+            roomMap[r.key] = existing.id;
+            continue;
+          }
+          const newId = sortableId(Date.parse(r.createdAt) || Date.now()) as RoomId;
+          const stmts = [
+            statement(
+              `INSERT INTO rooms (id, kind, creator_id, direct_key, created_at, updated_at, last_message_at) VALUES (?, 'direct', ?, ?, ?, ?, ?)`,
+              newId,
+              adminUserId,
+              dKey,
+              r.createdAt,
+              r.createdAt,
+              r.lastMessageAt ?? null,
+            ),
+            ...memberIds.map((uid) =>
+              statement(
+                `INSERT INTO memberships (room_id, user_id, involvement, created_at, updated_at) VALUES (?, ?, 'everything', ?, ?) ON CONFLICT DO NOTHING`,
+                newId,
+                uid,
+                r.createdAt,
+                r.createdAt,
+              ),
+            ),
+          ];
+          await this.db.batch(stmts);
+          roomMap[r.key] = newId;
+        } else {
+          const name = (r.name || r.key).trim();
+          const [existing] = await this.db.all<{ id: RoomId }>(
+            `SELECT id FROM rooms WHERE lower(name) = lower(?) AND kind IN ('open', 'closed') LIMIT 1`,
+            name,
+          );
+          if (existing) {
+            roomMap[r.key] = existing.id;
+            continue;
+          }
+          const newId = sortableId(Date.parse(r.createdAt) || Date.now()) as RoomId;
+          const stmts = [
+            statement(
+              `INSERT INTO rooms (id, kind, name, creator_id, created_at, updated_at, last_message_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              newId,
+              r.kind,
+              name,
+              adminUserId,
+              r.createdAt,
+              r.createdAt,
+              r.lastMessageAt ?? null,
+            ),
+            r.kind === "open"
+              ? statement(
+                  `INSERT INTO memberships (room_id, user_id, involvement, created_at, updated_at) SELECT ?, id, 'mentions', ?, ? FROM users WHERE status = 0 AND role <> 2 ON CONFLICT DO NOTHING`,
+                  newId,
+                  r.createdAt,
+                  r.createdAt,
+                )
+              : statement(
+                  `INSERT INTO memberships (room_id, user_id, involvement, created_at, updated_at) VALUES (?, ?, 'everything', ?, ?) ON CONFLICT DO NOTHING`,
+                  newId,
+                  adminUserId,
+                  r.createdAt,
+                  r.createdAt,
+                ),
+          ];
+          await this.db.batch(stmts);
+          roomMap[r.key] = newId;
+        }
+      }
+
+      return { adminUserId, userMap, roomMap };
+    });
+  }
+
+  async importTouchRoom(roomId: RoomId, lastMessageAt: string): Promise<void> {
+    await this.db.run(
+      `UPDATE rooms SET last_message_at = CASE WHEN last_message_at IS NULL OR last_message_at < ?1 THEN ?1 ELSE last_message_at END WHERE id = ?2`,
+      lastMessageAt,
+      roomId,
+    );
   }
 }
 
