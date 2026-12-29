@@ -194,8 +194,6 @@ export interface Env {
   HOST?: HostInfo;
   /** Optional direct-to-storage upload planner for hosts that avoid proxying large uploads through the server. */
   DIRECT_UPLOADS?: DirectUploadPlanner;
-  /** Temporary secret token gating `/api/internal/slack-import/*`. */
-  EMBER_IMPORT_TOKEN?: string;
 }
 
 /** Whether people may sign in with just a name, and guests who did may stay signed in. */

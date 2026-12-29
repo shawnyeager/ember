@@ -239,7 +239,6 @@ import { webPush } from "./push/keys";
 import { deletePushSubscription, listPushSubscriptions, savePushSubscription, sendTestNotification } from "./push/subscriptions";
 import { showQrCode } from "./qr-code";
 import { RECOVERY_PATH, resetPassword } from "./recovery";
-import { SLACK_IMPORT_PREFIX, slackImport } from "./slack-import";
 import { releaseCheck } from "./releases";
 import { urlOf } from "./request-url";
 import { addressTag, sessionTag, taggedAddress } from "./revocations";
@@ -2087,7 +2086,6 @@ async function route(request: Request, env: Env, pathname: string): Promise<Resp
   // Nor is password recovery's script, whose token another site's page can't send, since its header
   // takes a preflight nothing here answers.
   if (pathname === RECOVERY_PATH) return resetPassword(request, env);
-  if (pathname.startsWith(SLACK_IMPORT_PREFIX)) return slackImport(request, env, pathname);
   // A browser's report of what a page's policy blocked comes without the page's cookies or origin,
   // and from any browser the page reached.
   if (pathname === CSP_REPORT_PATH) return cspReport(request);
